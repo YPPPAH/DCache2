@@ -1,0 +1,803 @@
+<?xml version="1.0" ?>
+<job id="DCache">
+<script language="JScript"><![CDATA[
+var path = WScript.ScriptFullName.replace(/'/g, "''");
+var cmd = ". ([scriptblock]::Create(([xml][IO.File]::ReadAllText('" + path + "')).job.resource.InnerText))";
+new ActiveXObject("Shell.Application").ShellExecute("powershell.exe",
+    '-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -Command "' + cmd + '"', "", "runas", 0);
+]]></script>
+<resource id="ps"><![CDATA[
+#requires -Version 5.1
+# DCache 2 - clean junk and find big items on the Windows drive.
+# Nothing is deleted until you tick items and confirm.
+
+$ErrorActionPreference = 'Stop'
+trap {
+    Add-Type -AssemblyName System.Windows.Forms
+    [void][System.Windows.Forms.MessageBox]::Show("DCache stopped: $($_.Exception.Message)", 'DCache')
+    break
+}
+
+# ---------- Run as administrator ----------
+$identity  = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]$identity
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if (-not $PSCommandPath) { Write-Host 'Save this as DCache.ps1 and run the file.'; return }
+        Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`""
+    return
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName Microsoft.VisualBasic
+
+# ---------- Engine ----------
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+
+namespace DCache2 {
+    public class Result { public long Bytes; public long Files; public long Skipped; }
+    public class Big { public string Path; public long Bytes; public bool IsFolder; }
+
+    class Job {
+        public Regex Filter; public DateTime Cutoff; public bool Delete; public bool DumpsOnly;
+        public Result R = new Result();
+    }
+
+    public static class Engine {
+        public static long Scanned;
+
+        public static Task<Result> RunAsync(string[] roots, string filter, int ageHours, bool dumpsOnly, bool delete) {
+            return Task.Run(() => Run(roots, filter, ageHours, dumpsOnly, delete));
+        }
+
+        public static Task<List<Big>> FindBigAsync(string root, long minFile, long minFolder) {
+            return Task.Run(() => FindBig(root, minFile, minFolder));
+        }
+
+        static bool IsLink(FileSystemInfo i) {
+            return (i.Attributes & FileAttributes.ReparsePoint) != 0;
+        }
+
+        static DateTime Newest(FileSystemInfo i) {
+            return i.CreationTimeUtc > i.LastWriteTimeUtc ? i.CreationTimeUtc : i.LastWriteTimeUtc;
+        }
+
+        // ----- Cleaning -----
+        static Result Run(string[] roots, string filter, int ageHours, bool dumpsOnly, bool delete) {
+            Job j = new Job();
+            j.Filter = String.IsNullOrEmpty(filter) ? null : new Regex(filter, RegexOptions.IgnoreCase);
+            j.Cutoff = ageHours > 0 ? DateTime.UtcNow.AddHours(-ageHours) : DateTime.MaxValue;
+            j.Delete = delete;
+            j.DumpsOnly = dumpsOnly;
+            foreach (string root in roots) {
+                try {
+                    if (File.Exists(root)) {
+                        Handle(new FileInfo(root), j);
+                    } else if (Directory.Exists(root)) {
+                        DirectoryInfo d = new DirectoryInfo(root);
+                        if (!IsLink(d)) Walk(d, j);
+                    }
+                } catch (Exception) { j.R.Skipped++; }
+            }
+            return j.R;
+        }
+
+        static void Walk(DirectoryInfo dir, Job j) {
+            FileSystemInfo[] entries;
+            try { entries = dir.GetFileSystemInfos(); }
+            catch (Exception) { j.R.Skipped++; return; }
+
+            foreach (FileSystemInfo e in entries) {
+                DirectoryInfo sub = e as DirectoryInfo;
+                if (sub == null) { Handle((FileInfo)e, j); continue; }
+                if (IsLink(sub)) continue;   // never follow links to other folders
+                bool old = Newest(sub) < j.Cutoff;
+                Walk(sub, j);
+                if (j.Delete && j.Filter == null && old) {
+                    try { sub.Delete(); } catch (Exception) { }   // only works if empty
+                }
+            }
+        }
+
+        static void Handle(FileInfo f, Job j) {
+            if (j.Filter != null && !j.Filter.IsMatch(f.Name)) return;
+            try {
+                if (Newest(f) >= j.Cutoff) return;
+                if (j.DumpsOnly && !IsCrashDump(f)) return;
+                long size = f.Length;
+                if (j.Delete) {
+                    if (f.IsReadOnly) f.IsReadOnly = false;
+                    f.Delete();
+                }
+                j.R.Bytes += size;
+                j.R.Files++;
+            } catch (Exception) { j.R.Skipped++; }
+        }
+
+        // Checks the file header, so database exports named .dmp are left alone.
+        static bool IsCrashDump(FileInfo f) {
+            try {
+                using (FileStream s = new FileStream(f.FullName, FileMode.Open, FileAccess.Read,
+                                                     FileShare.ReadWrite | FileShare.Delete)) {
+                    byte[] b = new byte[4];
+                    if (s.Read(b, 0, 4) != 4) return false;
+                    string h = Encoding.ASCII.GetString(b);
+                    return h == "MDMP" || h == "PAGE";
+                }
+            } catch (Exception) { return false; }
+        }
+
+        // ----- Finding big items -----
+        static List<Big> FindBig(string root, long minFile, long minFolder) {
+            Scanned = 0;
+            List<Big> found = new List<Big>();
+            Measure(new DirectoryInfo(root), true, minFile, minFolder, found);
+            found.Sort((a, b) => b.Bytes.CompareTo(a.Bytes));
+            return found;
+        }
+
+        // Returns { total size, size not yet covered by a listed item }
+        static long[] Measure(DirectoryInfo dir, bool isRoot, long minFile, long minFolder, List<Big> found) {
+            long total = 0, rest = 0;
+            FileSystemInfo[] entries;
+            try { entries = dir.GetFileSystemInfos(); }
+            catch (Exception) { return new long[] { 0, 0 }; }
+
+            foreach (FileSystemInfo e in entries) {
+                DirectoryInfo sub = e as DirectoryInfo;
+                if (sub != null) {
+                    if (IsLink(sub)) continue;
+                    if (isRoot && sub.Name.Equals("$Recycle.Bin", StringComparison.OrdinalIgnoreCase)) continue;
+                    long[] m = Measure(sub, false, minFile, minFolder, found);
+                    total += m[0];
+                    rest += m[1];
+                    continue;
+                }
+                Scanned++;
+                // Skip cloud-only files: they take no space on this drive.
+                if (((int)e.Attributes & (0x1000 | 0x40000 | 0x400000)) != 0) continue;
+                long size = ((FileInfo)e).Length;
+                total += size;
+                if (size >= minFile) Add(found, e.FullName, size, false);
+                else rest += size;
+            }
+
+            if (!isRoot && rest >= minFolder) {
+                Add(found, dir.FullName, total, true);
+                rest = 0;
+            }
+            return new long[] { total, rest };
+        }
+
+        static void Add(List<Big> found, string path, long bytes, bool folder) {
+            Big b = new Big();
+            b.Path = path; b.Bytes = bytes; b.IsFolder = folder;
+            found.Add(b);
+        }
+    }
+}
+'@
+
+# ---------- Locations ----------
+$drive = $env:SystemDrive
+$win   = $env:SystemRoot
+$user  = $env:USERPROFILE
+$local = $env:LOCALAPPDATA
+$roam  = $env:APPDATA
+$pd    = $env:ProgramData
+$sid   = $identity.User.Value
+
+foreach ($p in @($drive, $win, $user, $local, $roam, $pd)) {
+    if ([string]::IsNullOrWhiteSpace($p)) { throw 'A Windows folder variable is missing. Stopping for safety.' }
+}
+
+# The Clean tab never uses these as a starting folder
+$protected = @($win, $user, $local, $roam, $pd, "$win\System32", "$win\WinSxS", "$win\Installer")
+
+# Find big items never deletes these folders or anything that contains them
+$special = @($win, $user, $local, $roam, $pd, "$user\AppData", "$user\AppData\LocalLow", "$user\Downloads") + @(
+    foreach ($n in 'Desktop', 'MyDocuments', 'MyPictures', 'MyVideos', 'MyMusic') { [Environment]::GetFolderPath($n) })
+$special = @($special | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Select-Object -Unique)
+
+# ---------- Helpers ----------
+function Wait-Engine($task, [scriptblock]$Tick) {
+    while (-not $task.IsCompleted) {
+        if ($Tick) { & $Tick }
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 40
+    }
+    if ($task.IsFaulted) { throw $task.Exception.InnerException }
+    $task.Result
+}
+
+function Invoke-Tool([string]$Exe, [string]$Arguments) {
+    $proc = Start-Process $Exe -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+    $null = $proc.Handle
+    while (-not $proc.HasExited) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 100
+    }
+    if ($proc.ExitCode -notin 0, 3010) { throw "$Exe failed with code $($proc.ExitCode)" }
+}
+
+function Format-Size($bytes) {
+    if ($null -eq $bytes) { return 'Unknown' }
+    if ($bytes -ge 1GB)   { return '{0:N2} GB' -f ($bytes / 1GB) }
+    if ($bytes -ge 1MB)   { return '{0:N1} MB' -f ($bytes / 1MB) }
+    return '{0:N0} KB' -f ($bytes / 1KB)
+}
+
+function Test-Under([string]$path, [string]$root) {
+    if (-not $root) { return $false }
+    $root = $root.TrimEnd('\')
+    ($path -eq $root) -or $path.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)
+}
+
+# ---------- What can be cleaned ----------
+$targets = New-Object System.Collections.ArrayList
+function Add-Target {
+    param(
+        [string]$Name, [string]$Level, [string]$Note,
+        [string[]]$Paths = @(), [string]$Filter = '', [int]$AgeHours = 0, [switch]$DumpsOnly,
+        [string[]]$Procs = @(), [string[]]$Services = @(),
+        [scriptblock]$SizeOf, [scriptblock]$Action
+    )
+    [void]$targets.Add([pscustomobject]@{
+        Name = $Name; Level = $Level; Note = $Note; Paths = $Paths; Filter = $Filter
+        AgeHours = $AgeHours; DumpsOnly = [bool]$DumpsOnly; Procs = $Procs; Services = $Services
+        SizeOf = $SizeOf; Action = $Action; Bytes = $null
+    })
+}
+
+# --- Safe: Windows ---
+Add-Target 'User temp files' Safe 'Only items older than 24 hours' -AgeHours 24 -Paths "$local\Temp"
+Add-Target 'Windows temp files' Safe 'Only items older than 24 hours' -AgeHours 24 -Paths @(
+    "$win\Temp", "$win\SystemTemp",
+    "$win\ServiceProfiles\LocalService\AppData\Local\Temp",
+    "$win\ServiceProfiles\NetworkService\AppData\Local\Temp",
+    "$win\System32\config\systemprofile\AppData\Local\Temp")
+Add-Target 'Crash dumps (all apps)' Safe 'Only needed to investigate crashes' -Filter '\.(dmp|mdmp)$' -DumpsOnly -AgeHours 24 -Paths @(
+    "$local\*", "$roam\*", "$pd\*", "$win\Minidump", "$win\MEMORY.DMP", "$win\LiveKernelReports")
+Add-Target 'Windows error reports' Safe 'Old problem reports' -Paths @(
+    "$pd\Microsoft\Windows\WER\ReportArchive", "$pd\Microsoft\Windows\WER\ReportQueue",
+    "$local\Microsoft\Windows\WER\ReportArchive", "$local\Microsoft\Windows\WER\ReportQueue")
+Add-Target 'Old Windows logs' Safe 'Only logs older than 7 days' -Filter '\.(log|cab|etl)$' -AgeHours 168 -Paths @(
+    "$win\Logs\CBS", "$win\Logs\DISM", "$win\Logs\MoSetup", "$win\Logs\WindowsUpdate", "$pd\USOShared\Logs")
+Add-Target 'Windows Update downloads' Safe 'Windows downloads them again if needed' `
+    -Paths "$win\SoftwareDistribution\Download" -Services @('wuauserv', 'bits')
+Add-Target 'Delivery Optimization cache' Safe 'Update files shared with other PCs' `
+    -Paths "$win\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache" `
+    -Action { Delete-DeliveryOptimizationCache -Force | Out-Null }
+Add-Target 'Windows web and Store app cache' Safe 'Only items older than 7 days' -AgeHours 168 -Paths @(
+    "$local\Microsoft\Windows\INetCache", "$local\Packages\*\TempState",
+    "$local\Packages\*\AC\INetCache", "$local\Packages\*\AC\Temp")
+Add-Target 'Graphics shader caches' Safe 'Games may stutter briefly while rebuilding' -Paths @(
+    "$local\D3DSCache", "$local\NVIDIA\DXCache", "$local\NVIDIA\GLCache",
+    "$user\AppData\LocalLow\NVIDIA\PerDriverVersion\DXCache", "$pd\NVIDIA Corporation\NV_Cache",
+    "$local\AMD\DxCache", "$local\AMD\DxcCache", "$local\AMD\VkCache")
+
+# --- Safe: browsers ---
+$browsers = @(
+    @('Chrome cache',  "$local\Google\Chrome\User Data", 'chrome'),
+    @('Edge cache',    "$local\Microsoft\Edge\User Data", 'msedge'),
+    @('Brave cache',   "$local\BraveSoftware\Brave-Browser\User Data", 'brave'),
+    @('Vivaldi cache', "$local\Vivaldi\User Data", 'vivaldi'))
+foreach ($b in $browsers) {
+    Add-Target $b[0] Safe 'Keeps passwords, history and logins. Close it first' -Procs $b[2] -Paths @(
+        "$($b[1])\*\Cache", "$($b[1])\*\Code Cache", "$($b[1])\*\GPUCache")
+}
+Add-Target 'Opera cache' Safe 'Keeps passwords, history and logins. Close it first' -Procs 'opera' -Paths @(
+    "$local\Opera Software\*\Cache", "$local\Opera Software\*\*\Cache")
+Add-Target 'Firefox cache' Safe 'Keeps passwords, history and logins. Close it first' -Procs 'firefox' `
+    -Paths "$local\Mozilla\Firefox\Profiles\*\cache2"
+
+# --- Safe: apps ---
+$apps = @(
+    @('Discord cache', "$roam\discord", 'Discord'),
+    @('Slack cache', "$roam\Slack", 'slack'),
+    @('Teams cache', "$local\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\EBWebView\*", 'ms-teams'))
+foreach ($a in $apps) {
+    Add-Target $a[0] Safe 'Close the app first' -Procs $a[2] -Paths @(
+        "$($a[1])\Cache", "$($a[1])\Code Cache", "$($a[1])\GPUCache")
+}
+Add-Target 'VS Code cache' Safe 'Close VS Code first' -Procs 'Code' -Paths @(
+    "$roam\Code\Cache", "$roam\Code\CachedData", "$roam\Code\Code Cache",
+    "$roam\Code\GPUCache", "$roam\Code\CachedExtensionVSIXs")
+Add-Target 'Steam web cache' Safe 'Does not touch games. Close Steam first' -Procs 'steam' -Paths "$local\Steam\htmlcache"
+Add-Target 'Epic web cache' Safe 'Does not touch games. Close Epic first' -Procs 'EpicGamesLauncher' `
+    -Paths "$local\EpicGamesLauncher\Saved\webcache*"
+Add-Target 'App update leftovers' Safe 'Downloaded installers for app updates' -AgeHours 24 -Paths @(
+    "$local\*-updater\pending", "$local\SquirrelTemp")
+Add-Target 'Minecraft logs' Safe 'Does not touch worlds or mods' -Paths @(
+    "$roam\.minecraft\logs", "$roam\.minecraft\crash-reports")
+
+# --- Review: general ---
+Add-Target 'Recycle Bin' Review 'Permanently removes what is in it' -Paths "$drive\`$Recycle.Bin\$sid" `
+    -Action { Clear-RecycleBin -DriveLetter $drive.TrimEnd(':') -Force -ErrorAction SilentlyContinue }
+Add-Target 'Prefetch' Review 'Tiny gain. Apps may start slower for a while' -Paths "$win\Prefetch"
+Add-Target 'Graphics driver installers' Review 'Leftover NVIDIA and AMD setup files' -Paths @(
+    "$drive\NVIDIA\*", "$drive\AMD\*", "$pd\NVIDIA Corporation\Downloader")
+Add-Target 'Chrome built-in AI model' Review 'Chrome may download it again' -Procs 'chrome' `
+    -Paths "$local\Google\Chrome\User Data\OptGuideOnDeviceModel"
+Add-Target 'Browser offline site data' Review 'Some sites must reload offline files' -Procs @('chrome', 'msedge', 'brave') -Paths @(
+    "$local\Google\Chrome\User Data\*\Service Worker\CacheStorage",
+    "$local\Microsoft\Edge\User Data\*\Service Worker\CacheStorage",
+    "$local\BraveSoftware\Brave-Browser\User Data\*\Service Worker\CacheStorage")
+Add-Target 'Spotify storage' Review 'Offline songs must be downloaded again' -Procs 'Spotify' -Paths "$local\Spotify\Storage"
+Add-Target 'Telegram media cache' Review 'Media downloads again from the cloud' -Procs 'Telegram' -Paths @(
+    "$roam\Telegram Desktop\tdata\user_data*\cache", "$roam\Telegram Desktop\tdata\user_data*\media_cache")
+Add-Target 'Adobe media cache' Review 'Video previews are rebuilt. Close Adobe apps first' -Paths @(
+    "$roam\Adobe\Common\Media Cache Files", "$roam\Adobe\Common\Media Cache")
+
+# --- Review: developer ---
+Add-Target 'npm, Yarn, pnpm and Bun cache' Review 'Packages download again when needed' -Paths @(
+    "$local\npm-cache", "$local\Yarn\Cache", "$local\pnpm\store", "$local\pnpm-cache", "$user\.bun\install\cache")
+Add-Target 'pip and uv cache' Review 'Packages download again when needed' -Paths @("$local\pip\cache", "$local\uv\cache")
+Add-Target 'NuGet packages' Review 'Projects must restore packages again' -Paths @(
+    "$user\.nuget\packages", "$local\NuGet\v3-cache")
+Add-Target 'Gradle cache' Review 'Next build is slower. Close Java apps first' -Procs @('java', 'javaw') -Paths "$user\.gradle\caches"
+Add-Target 'Maven repository' Review 'Also removes packages you installed locally' -Procs @('java', 'javaw') -Paths "$user\.m2\repository"
+Add-Target 'Rust and Go caches' Review 'Packages download again when needed' -Paths @(
+    "$user\.cargo\registry\cache", "$user\.cargo\registry\src", "$user\go\pkg\mod", "$local\go-build")
+Add-Target 'Test browsers and Electron cache' Review 'Playwright and Puppeteer must reinstall them' -Paths @(
+    "$local\ms-playwright", "$user\.cache\puppeteer", "$local\electron\Cache", "$local\electron-builder\Cache")
+Add-Target 'JetBrains IDE caches' Review 'Projects are indexed again. Close the IDE first' `
+    -Procs @('idea64', 'pycharm64', 'webstorm64', 'rider64', 'clion64') -Paths @(
+    "$local\JetBrains\*\caches", "$local\JetBrains\*\index", "$local\JetBrains\*\log")
+Add-Target 'Unreal and Unity caches' Review 'Rebuilt on next use. Close the editor first' -Procs @('UnrealEditor', 'UE4Editor', 'Unity') -Paths @(
+    "$local\UnrealEngine\*\DerivedDataCache", "$local\Unity\cache")
+
+# --- Review: AI ---
+Add-Target 'Hugging Face models' Review 'Large AI downloads. Close AI apps first' -Paths @(
+    "$user\.cache\huggingface\hub", "$user\.cache\huggingface\xet")
+Add-Target 'PyTorch and Whisper models' Review 'AI models download again when needed' -Paths @(
+    "$user\.cache\torch", "$user\.cache\whisper")
+Add-Target 'Ollama models' Review 'Removes ALL models, including custom ones' -Procs @('ollama', 'ollama app') -Paths "$user\.ollama\models"
+Add-Target 'LM Studio models' Review 'Removes ALL models, including ones you added' -Procs 'LM Studio' -Paths @(
+    "$user\.lmstudio\models", "$user\.cache\lm-studio\models")
+
+# --- System ---
+Add-Target 'Hibernation file' System 'Turns off hibernation and Fast Startup' `
+    -SizeOf {
+        $f = @(([IO.DirectoryInfo]"$drive\").GetFiles('hiberfil.sys'))
+        if ($f.Count) { $f[0].Length } else { 0 }
+    } `
+    -Action { Invoke-Tool 'powercfg.exe' '/hibernate off' }
+Add-Target 'Previous Windows version' System 'You cannot go back to the old version afterwards' `
+    -SizeOf {
+        (Wait-Engine ([DCache2.Engine]::RunAsync([string[]]@("$drive\Windows.old"), '', 0, $false, $false))).Bytes
+    } `
+    -Action {
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches\Previous Installations'
+        if (-not (Test-Path $key)) { throw 'Use the Windows Storage settings button for this one.' }
+        New-ItemProperty -Path $key -Name 'StateFlags0777' -Value 2 -PropertyType DWord -Force | Out-Null
+        Invoke-Tool 'cleanmgr.exe' '/sagerun:777'
+    }
+Add-Target 'Old Windows components' System 'Slow. You cannot uninstall older updates afterwards' `
+    -SizeOf { $null } `
+    -Action { Invoke-Tool 'dism.exe' '/Online /Cleanup-Image /StartComponentCleanup' }
+
+# ---------- Clean tab operations ----------
+function Get-TargetPaths($t) {
+    foreach ($p in $t.Paths) {
+        foreach ($i in @(Get-Item -Path $p -Force -ErrorAction SilentlyContinue)) {
+            $full = $i.FullName.TrimEnd('\')
+            if ($full -like "$drive\*" -and $full.Split('\').Count -ge 3 -and $protected -notcontains $full) { $full }
+        }
+    }
+}
+
+function Invoke-Engine($t, [bool]$delete) {
+    [string[]]$paths = @(Get-TargetPaths $t)
+    Wait-Engine ([DCache2.Engine]::RunAsync($paths, $t.Filter, $t.AgeHours, $t.DumpsOnly, $delete))
+}
+
+function Measure-Target($t) {
+    if ($t.SizeOf) { $t.Bytes = & $t.SizeOf }
+    else           { $t.Bytes = (Invoke-Engine $t $false).Bytes }
+}
+
+function Clear-Target($t) {
+    if ($t.Procs.Count -and (Get-Process -Name $t.Procs -ErrorAction SilentlyContinue)) {
+        Write-Log "SKIPPED $($t.Name): close $($t.Procs -join ' / ') and try again."
+        return
+    }
+    $stopped = @()
+    try {
+        foreach ($name in $t.Services) {
+            $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+            if ($svc -and $svc.Status -eq 'Running') {
+                $stopped += $name
+                Stop-Service -Name $name -Force
+            }
+        }
+        if ($t.Action) {
+            & $t.Action
+            Write-Log "Done: $($t.Name)"
+        } else {
+            $r = Invoke-Engine $t $true
+            $script:deleted += $r.Files
+            Write-Log "Done: $($t.Name) - $($r.Files) files, $(Format-Size $r.Bytes) deleted, $($r.Skipped) in use or blocked"
+        }
+    } finally {
+        foreach ($name in $stopped) { Start-Service -Name $name -ErrorAction SilentlyContinue }
+    }
+}
+
+# ---------- Find big items: what may be deleted ----------
+function Get-Advice([string]$path) {
+    $no  = { param($text) [pscustomobject]@{ Locked = $true;  Text = $text } }
+    $yes = { param($text) [pscustomobject]@{ Locked = $false; Text = $text } }
+
+    if (Test-Under $path "$drive\Windows.old") { return & $no 'LOCKED: use "Previous Windows version" on the Clean tab' }
+    if (Test-Under $path $win) { return & $no 'LOCKED: part of Windows' }
+    foreach ($r in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, "$local\Programs")) {
+        if (Test-Under $path $r) { return & $no 'LOCKED: uninstall it in Settings > Apps or its launcher' }
+    }
+    if (Test-Under $path $pd) { return & $no 'LOCKED: shared app data, manage it in its app' }
+    foreach ($s in $special) {
+        if (Test-Under $s $path) { return & $no 'LOCKED: main folder, open it to look inside' }
+    }
+    foreach ($r in 'Recovery', 'Boot', 'EFI', 'System Volume Information', 'Config.Msi') {
+        if (Test-Under $path "$drive\$r") { return & $no 'LOCKED: part of Windows' }
+    }
+    if ($path -match '^[A-Za-z]:\\[^\\]+\.sys$') { return & $no 'LOCKED: Windows memory or hibernation file' }
+    if ($path -match '\.(vhd|vhdx|avhdx|vmdk|vdi)$') { return & $no 'LOCKED: virtual disk, manage it in Docker, WSL or the VM app' }
+    if (Test-Under $path $env:OneDrive) { return & $no 'LOCKED: OneDrive. Right-click it and choose Free up space' }
+    if ((Test-Under $path (Split-Path $user -Parent)) -and -not (Test-Under $path $user)) {
+        return & $no 'LOCKED: belongs to another user'
+    }
+    foreach ($r in "$local\Microsoft", "$roam\Microsoft", "$local\Packages") {
+        if (Test-Under $path $r) { return & $no 'LOCKED: Windows or Store app data' }
+    }
+    if ($path -match 'minecraft|\\saves(\\|$)') { return & $yes 'CAREFUL: may contain worlds or saves' }
+    if (Test-Under $path "$user\AppData") { return & $yes 'CAREFUL: app data, may include settings or saves' }
+    if (Test-Under $path "$user\Downloads") { return & $yes 'Download: delete it if you no longer need it' }
+    return & $yes 'Check what it is first'
+}
+
+# ---------- Window ----------
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$script:busy    = $false
+$script:ready   = $false
+$script:deleted = 0
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text = 'DCache 2'
+$form.Size = New-Object System.Drawing.Size(1060, 780)
+$form.MinimumSize = New-Object System.Drawing.Size(900, 560)
+$form.StartPosition = 'CenterScreen'
+$form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
+
+$header = New-Object System.Windows.Forms.Label
+$header.Dock = 'Top'
+$header.Height = 34
+$header.Padding = New-Object System.Windows.Forms.Padding(8, 9, 0, 0)
+
+$logBox = New-Object System.Windows.Forms.TextBox
+$logBox.Dock = 'Bottom'
+$logBox.Height = 130
+$logBox.Multiline = $true
+$logBox.ReadOnly = $true
+$logBox.ScrollBars = 'Vertical'
+
+$tabs = New-Object System.Windows.Forms.TabControl
+$tabs.Dock = 'Fill'
+$cleanTab = New-Object System.Windows.Forms.TabPage('Clean')
+$bigTab   = New-Object System.Windows.Forms.TabPage('Find big items')
+$tabs.TabPages.Add($cleanTab)
+$tabs.TabPages.Add($bigTab)
+
+function New-List($columns) {
+    $l = New-Object System.Windows.Forms.ListView
+    $l.Dock = 'Fill'
+    $l.View = 'Details'
+    $l.CheckBoxes = $true
+    $l.FullRowSelect = $true
+    foreach ($c in $columns) { [void]$l.Columns.Add($c[0], $c[1]) }
+    $l
+}
+
+function New-Bar {
+    $p = New-Object System.Windows.Forms.FlowLayoutPanel
+    $p.Dock = 'Bottom'
+    $p.Height = 44
+    $p.Padding = New-Object System.Windows.Forms.Padding(4)
+    $p
+}
+
+function New-Button($bar, [string]$text, [int]$width) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $text
+    $b.Width = $width
+    $b.Height = 30
+    $bar.Controls.Add($b)
+    $b
+}
+
+function New-Total($bar) {
+    $l = New-Object System.Windows.Forms.Label
+    $l.AutoSize = $true
+    $l.Padding = New-Object System.Windows.Forms.Padding(8, 8, 0, 0)
+    $bar.Controls.Add($l)
+    $l
+}
+
+# Clean tab
+$list = New-List @(@('Item', 240), @('Size', 100), @('What to know', 620))
+$groups = @{
+    Safe   = New-Object System.Windows.Forms.ListViewGroup('Safe to clean')
+    Review = New-Object System.Windows.Forms.ListViewGroup('Review first')
+    System = New-Object System.Windows.Forms.ListViewGroup('System changes')
+}
+foreach ($k in 'Safe', 'Review', 'System') { [void]$list.Groups.Add($groups[$k]) }
+foreach ($t in $targets) {
+    $row = New-Object System.Windows.Forms.ListViewItem($t.Name)
+    [void]$row.SubItems.Add('-')
+    [void]$row.SubItems.Add($t.Note)
+    $row.Tag = $t
+    $row.Group = $groups[$t.Level]
+    [void]$list.Items.Add($row)
+}
+$cleanBar   = New-Bar
+$scanBtn    = New-Button $cleanBar 'Scan' 70
+$safeBtn    = New-Button $cleanBar 'Tick safe items' 115
+$noneBtn    = New-Button $cleanBar 'Untick all' 85
+$openBtn    = New-Button $cleanBar 'Open folder' 95
+$winBtn     = New-Button $cleanBar 'Windows Storage settings' 165
+$restoreBtn = New-Button $cleanBar 'Restore points' 105
+$cleanBtn   = New-Button $cleanBar 'Delete selected' 120
+$total      = New-Total $cleanBar
+$cleanTab.Controls.Add($list)
+$cleanTab.Controls.Add($cleanBar)
+
+# Find big items tab
+$big = New-List @(@('Size', 90), @('Type', 60), @('Location', 500), @('Advice', 350))
+$bigBar     = New-Bar
+$findBtn    = New-Button $bigBar 'Search drive' 110
+$bigOpenBtn = New-Button $bigBar 'Open location' 110
+$bigDelBtn  = New-Button $bigBar 'Move selected to Recycle Bin' 200
+$bigTotal   = New-Total $bigBar
+$bigTab.Controls.Add($big)
+$bigTab.Controls.Add($bigBar)
+
+$form.Controls.Add($tabs)
+$form.Controls.Add($logBox)
+$form.Controls.Add($header)
+
+function Write-Log([string]$text) {
+    $logBox.AppendText("$(Get-Date -Format 'HH:mm:ss')  $text`r`n")
+}
+
+function Get-FreeBytes { (New-Object System.IO.DriveInfo($drive)).AvailableFreeSpace }
+
+function Update-Header {
+    $header.Text = "Cleaning $drive for $env:USERNAME    |    Free space: $(Format-Size (Get-FreeBytes))"
+}
+
+function Update-Total {
+    [long]$sum = 0
+    foreach ($row in $list.CheckedItems) { if ($row.Tag.Bytes) { $sum += $row.Tag.Bytes } }
+    $total.Text = "Selected: $(Format-Size $sum)"
+}
+
+# Ticked big items, leaving out anything inside another ticked folder
+function Get-BigSelection {
+    $rows = @($big.CheckedItems)
+    foreach ($row in $rows) {
+        $inside = $false
+        foreach ($other in $rows) {
+            if ($other.Tag.Path -ne $row.Tag.Path -and (Test-Under $row.Tag.Path $other.Tag.Path)) { $inside = $true; break }
+        }
+        if (-not $inside) { $row }
+    }
+}
+
+function Update-BigTotal {
+    [long]$sum = 0
+    foreach ($row in @(Get-BigSelection)) { $sum += $row.Tag.Bytes }
+    $bigTotal.Text = "Selected: $(Format-Size $sum)"
+}
+
+function Set-Busy([bool]$on) {
+    $script:busy = $on
+    $tabs.Enabled = -not $on
+    $form.UseWaitCursor = $on
+}
+
+function Update-Row($row) {
+    $row.SubItems[1].Text = 'Scanning...'
+    try {
+        Measure-Target $row.Tag
+        $row.SubItems[1].Text = Format-Size $row.Tag.Bytes
+    } catch {
+        $row.Tag.Bytes = $null
+        $row.SubItems[1].Text = 'Error'
+        Write-Log "Could not scan $($row.Text): $($_.Exception.Message)"
+    }
+}
+
+function Start-Scan {
+    Set-Busy $true
+    try {
+        Write-Log 'Scanning. Nothing is being deleted.'
+        [long]$sum = 0
+        foreach ($row in $list.Items) {
+            Update-Row $row
+            if ($row.Tag.Bytes) { $sum += $row.Tag.Bytes }
+        }
+        Write-Log "Scan finished. Found about $(Format-Size $sum)."
+    } finally {
+        Set-Busy $false
+        Update-Header
+        Update-Total
+    }
+}
+
+# ---------- Clean tab buttons ----------
+$scanBtn.Add_Click({ Start-Scan })
+$noneBtn.Add_Click({ foreach ($row in $list.Items) { $row.Checked = $false } })
+$safeBtn.Add_Click({
+    foreach ($row in $list.Items) { $row.Checked = ($row.Tag.Level -eq 'Safe' -and $row.Tag.Bytes -gt 0) }
+})
+$winBtn.Add_Click({ Start-Process 'ms-settings:storagesense' })
+$restoreBtn.Add_Click({ Start-Process 'SystemPropertiesProtection.exe' })
+$list.Add_ItemChecked({ if ($script:ready -and -not $script:busy) { Update-Total } })
+
+$openBtn.Add_Click({
+    if (-not $list.SelectedItems.Count) { Write-Log 'Click a row first, then Open folder.'; return }
+    $folders = @(Get-TargetPaths $list.SelectedItems[0].Tag | ForEach-Object {
+        if (Test-Path -LiteralPath $_ -PathType Leaf) { Split-Path $_ -Parent } else { $_ }
+    } | Select-Object -Unique)
+    if (-not $folders.Count) { Write-Log 'No folder to open for this item.'; return }
+    if ($folders.Count -gt 5) { Write-Log "This item covers $($folders.Count) folders. Opening the first 5." }
+    foreach ($f in ($folders | Select-Object -First 5)) { Start-Process explorer.exe -ArgumentList "`"$f`"" }
+})
+
+$cleanBtn.Add_Click({
+    $rows = @($list.CheckedItems)
+    if (-not $rows.Count) {
+        [void][System.Windows.Forms.MessageBox]::Show('Tick at least one item first.', 'DCache')
+        return
+    }
+    $names = ($rows | ForEach-Object { "- $($_.Text) ($(Format-Size $_.Tag.Bytes)): $($_.Tag.Note)" }) -join "`r`n"
+    $text  = "Permanently clean these items?`r`n`r`n$names`r`n`r`nThis cannot be undone."
+    $answer = [System.Windows.Forms.MessageBox]::Show($text, 'Confirm', 'YesNo', 'Warning', 'Button2')
+    if ($answer -ne 'Yes') { return }
+
+    Set-Busy $true
+    $script:deleted = 0
+    $before = Get-FreeBytes
+    $summary = ''
+    try {
+        foreach ($row in $rows) {
+            $row.SubItems[1].Text = 'Cleaning...'
+            Write-Log "Cleaning $($row.Text)..."
+            try { Clear-Target $row.Tag }
+            catch { Write-Log "FAILED $($row.Text): $($_.Exception.Message)" }
+            Update-Row $row
+            $row.Checked = $false
+        }
+        $gained  = [Math]::Max([long]0, [long]((Get-FreeBytes) - $before))
+        $summary = "Deleted $($script:deleted) files. Free space gained: $(Format-Size $gained)"
+        Write-Log $summary
+    } finally {
+        Set-Busy $false
+        Update-Header
+        Update-Total
+    }
+    if ($summary) { [void][System.Windows.Forms.MessageBox]::Show($summary, 'DCache') }
+})
+
+# ---------- Find big items buttons ----------
+$findBtn.Add_Click({
+    Set-Busy $true
+    try {
+        $big.Items.Clear()
+        Write-Log "Searching all of $drive. This can take several minutes."
+        $found = @(Wait-Engine ([DCache2.Engine]::FindBigAsync("$drive\", 100MB, 300MB)) {
+            $bigTotal.Text = "Checked $('{0:N0}' -f [DCache2.Engine]::Scanned) files"
+        })
+        $items = @(foreach ($f in $found) {
+            $a = Get-Advice $f.Path
+            [pscustomobject]@{ Path = $f.Path; Bytes = $f.Bytes; IsFolder = $f.IsFolder; Locked = $a.Locked; Advice = $a.Text }
+        })
+
+        # A folder that contains a locked item is locked too
+        $lockedPaths = @($items | Where-Object { $_.Locked -and -not (Test-Under $_.Path $win) } | ForEach-Object { $_.Path })
+        foreach ($i in $items) {
+            if ($i.Locked -or -not $i.IsFolder) { continue }
+            foreach ($lp in $lockedPaths) {
+                if (Test-Under $lp $i.Path) { $i.Locked = $true; $i.Advice = 'LOCKED: contains a protected item'; break }
+            }
+        }
+
+        $big.BeginUpdate()
+        try {
+            foreach ($i in $items) {
+                $row = New-Object System.Windows.Forms.ListViewItem((Format-Size $i.Bytes))
+                [void]$row.SubItems.Add($(if ($i.IsFolder) { 'Folder' } else { 'File' }))
+                [void]$row.SubItems.Add($i.Path)
+                [void]$row.SubItems.Add($i.Advice)
+                $row.Tag = $i
+                if ($i.Locked) { $row.ForeColor = [System.Drawing.Color]::Gray }
+                [void]$big.Items.Add($row)
+            }
+        } finally { $big.EndUpdate() }
+        Write-Log "Found $($items.Count) big items. Grey rows are locked for safety."
+    } catch {
+        Write-Log "Search failed: $($_.Exception.Message)"
+    } finally {
+        Set-Busy $false
+        Update-BigTotal
+    }
+})
+
+$big.Add_ItemCheck({
+    param($s, $e)
+    if ($big.Items[$e.Index].Tag.Locked) { $e.NewValue = [System.Windows.Forms.CheckState]::Unchecked }
+})
+$big.Add_ItemChecked({ if ($script:ready -and -not $script:busy) { Update-BigTotal } })
+
+$bigOpenBtn.Add_Click({
+    if (-not $big.SelectedItems.Count) { Write-Log 'Click a row first, then Open location.'; return }
+    Start-Process explorer.exe -ArgumentList "/select,`"$($big.SelectedItems[0].Tag.Path)`""
+})
+
+$bigDelBtn.Add_Click({
+    $rows = @(Get-BigSelection)
+    if (-not $rows.Count) {
+        [void][System.Windows.Forms.MessageBox]::Show('Tick at least one item first.', 'DCache')
+        return
+    }
+    $names = ($rows | Select-Object -First 15 | ForEach-Object { "- $($_.Text)  $($_.Tag.Path)" }) -join "`r`n"
+    if ($rows.Count -gt 15) { $names += "`r`n...and $($rows.Count - 15) more" }
+    $text = "Move these to the Recycle Bin?`r`n`r`n$names`r`n`r`n" +
+            'WARNING: items too big for the Recycle Bin are deleted PERMANENTLY.'
+    $answer = [System.Windows.Forms.MessageBox]::Show($text, 'Confirm', 'YesNo', 'Warning', 'Button2')
+    if ($answer -ne 'Yes') { return }
+
+    Set-Busy $true
+    try {
+        foreach ($row in $rows) {
+            $path = $row.Tag.Path
+            Write-Log "Moving $path..."
+            [System.Windows.Forms.Application]::DoEvents()
+            try {
+                if ($row.Tag.IsFolder) {
+                    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+                } else {
+                    [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+                }
+            } catch { Write-Log "FAILED $path : $($_.Exception.Message)" }
+        }
+        foreach ($row in @($big.Items)) {
+            if (-not (Test-Path -LiteralPath $row.Tag.Path)) { $big.Items.Remove($row) }
+        }
+        foreach ($row in $list.Items) { if ($row.Text -eq 'Recycle Bin') { Update-Row $row } }
+        Write-Log 'Finished. Empty the Recycle Bin on the Clean tab to get the space back.'
+    } finally {
+        Set-Busy $false
+        Update-Header
+        Update-BigTotal
+    }
+})
+
+$form.Add_FormClosing({
+    param($s, $e)
+    if ($script:busy) { $e.Cancel = $true; Write-Log 'Please wait for the current job to finish.' }
+})
+$form.Add_Shown({ $script:ready = $true; Start-Scan })
+
+Update-Header
+Update-Total
+Update-BigTotal
+[void]$form.ShowDialog()
+]]></resource>
+</job>
